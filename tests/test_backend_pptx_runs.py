@@ -4,7 +4,7 @@
 from pathlib import Path
 
 import pytest
-from docling_core.types.doc import DocItemLabel
+from docling_core.types.doc import ContentLayer, DocItemLabel, GroupLabel
 from pptx import Presentation
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.oxml.ns import qn
@@ -262,3 +262,62 @@ def test_pptx_run_slide_jump_action_is_not_a_hyperlink(tmp_path: Path):
     markdown = doc.export_to_markdown()
     assert "slide2.xml" not in markdown
     assert "[the docs](https://example.com/docs)" in markdown
+
+
+def _notes_frame(prs):
+    """Add a blank slide and return its slide and the text frame of its notes."""
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    return slide, slide.notes_slide.notes_text_frame
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_pptx_notes_keep_run_level_formatting_and_hyperlinks(
+    tmp_path: Path, hidden: bool
+):
+    """Each run of a speaker note keeps its link and formatting in the notes layer."""
+
+    prs = Presentation()
+    slide, frame = _notes_frame(prs)
+    if hidden:
+        slide._element.set("show", "0")
+    _add_runs(
+        frame.paragraphs[0],
+        [
+            ("See the ", False, None),
+            ("guide", False, "https://example.com/guide"),
+            (" first", True, None),
+        ],
+    )
+
+    doc = _convert(prs, tmp_path / "notes_runs.pptx")
+
+    assert _runs(doc) == [
+        ("See the ", False, None),
+        ("guide", False, "https://example.com/guide"),
+        (" first", True, None),
+    ]
+    inline_groups = [g for g in doc.groups if g.label == GroupLabel.INLINE]
+    assert len(inline_groups) == 1
+    assert {item.parent.cref for item in doc.texts} == {inline_groups[0].self_ref}
+    assert {node.content_layer for node in [*doc.texts, *inline_groups]} == {
+        ContentLayer.NOTES
+    }
+    assert doc.export_to_markdown() == ""
+    assert (
+        doc.export_to_markdown(included_content_layers={ContentLayer.NOTES})
+        == "See the [guide](https://example.com/guide) **first**"
+    )
+
+
+def test_pptx_notes_give_one_item_per_non_blank_paragraph(tmp_path: Path):
+    """A note paragraph with one run is one item, and blank paragraphs give none."""
+
+    prs = Presentation()
+    _, frame = _notes_frame(prs)
+    frame.text = "First note \n\n  \nSecond note"
+
+    doc = _convert(prs, tmp_path / "notes_paragraphs.pptx")
+
+    assert [item.text for item in doc.texts] == ["First note", "Second note"]
+    assert [item.prov[0].charspan for item in doc.texts] == [(0, 10), (0, 11)]
+    assert not [g for g in doc.groups if g.label == GroupLabel.INLINE]

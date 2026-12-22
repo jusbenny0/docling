@@ -41,6 +41,7 @@ from docling_core.types.doc import (
     ListGroup,
     ListItem,
     MediaRef,
+    NodeItem,
     PictureClassificationLabel,
     PictureClassificationMetaField,
     PictureClassificationPrediction,
@@ -120,7 +121,7 @@ try:  # pragma: no cover - import-time guard
     from pptx.shapes.base import BaseShape
     from pptx.shapes.graphfrm import GraphicFrame
     from pptx.shapes.picture import Movie, Picture
-    from pptx.text.text import _Paragraph, _Run
+    from pptx.text.text import TextFrame, _Paragraph, _Run
 
     _PPTX_AVAILABLE = True
 except ImportError as e:  # pragma: no cover - import-time guard
@@ -1448,6 +1449,74 @@ class MsPowerpointDocumentBackend(DeclarativeDocumentBackend, PaginatedDocumentB
                 coalesced.append((label, text, format, hyperlink))
         return coalesced
 
+    def _add_text_runs(
+        self,
+        doc: DoclingDocument,
+        elements: list[_ParagraphRun],
+        parent: Optional[NodeItem],
+        make_prov: Callable[[str], ProvenanceItem],
+        content_layer: Optional[ContentLayer] = None,
+    ) -> None:
+        """Add one item per run, in an inline group when there are several.
+
+        Args:
+            doc: The document to add the items to.
+            elements: The runs of the paragraph, as `_iter_paragraph_runs`
+                returns them.
+            parent: The node that holds the item or the inline group.
+            make_prov: Build the provenance of a text.
+            content_layer: The layer of the items and of the inline group.
+        """
+        non_empty = _block_runs(elements)
+        text_parent = (
+            doc.add_inline_group(parent=parent, content_layer=content_layer)
+            if len(non_empty) > 1
+            else parent
+        )
+        for label, text, format, hyperlink in non_empty:
+            doc.add_text(
+                label=label,
+                parent=text_parent,
+                text=text,
+                prov=make_prov(text),
+                formatting=format,
+                hyperlink=hyperlink,
+                content_layer=content_layer,
+            )
+
+    def _handle_notes(
+        self,
+        text_frame: TextFrame,
+        parent_slide: Optional[NodeItem],
+        slide_ind: int,
+        doc: DoclingDocument,
+    ) -> None:
+        """Add the speaker notes of a slide, one block per non-blank paragraph.
+
+        Args:
+            text_frame: The text frame of the notes placeholder.
+            parent_slide: The group of the slide.
+            slide_ind: The zero-based index of the slide.
+            doc: The document to add the notes to.
+        """
+
+        def make_prov(text: str) -> ProvenanceItem:
+            # The notes are not on the slide, so they have no box there.
+            return ProvenanceItem(
+                page_no=slide_ind + 1,
+                charspan=[0, len(text)],
+                bbox=BoundingBox(l=0, t=0, r=0, b=0),
+            )
+
+        for paragraph in text_frame.paragraphs:
+            self._add_text_runs(
+                doc=doc,
+                elements=_trim_fragment_edges(self._iter_paragraph_runs(paragraph)),
+                parent=parent_slide,
+                make_prov=make_prov,
+                content_layer=ContentLayer.NOTES,
+            )
+
     def _add_list_item_with_formatting(
         self,
         doc: DoclingDocument,
@@ -1677,25 +1746,13 @@ class MsPowerpointDocumentBackend(DeclarativeDocumentBackend, PaginatedDocumentB
                         content_layer=content_layer,
                     )
                 else:
-                    # One item per run, in an inline group when there are several.
-                    non_empty = _block_runs(paragraph_elements)
-                    text_parent = (
-                        doc.add_inline_group(
-                            parent=parent_slide, content_layer=content_layer
-                        )
-                        if len(non_empty) > 1
-                        else parent_slide
+                    self._add_text_runs(
+                        doc=doc,
+                        elements=paragraph_elements,
+                        parent=parent_slide,
+                        make_prov=make_prov,
+                        content_layer=content_layer,
                     )
-                    for _, text, format, hyperlink in non_empty:
-                        doc.add_text(
-                            label=doc_label,
-                            parent=text_parent,
-                            text=text,
-                            prov=make_prov(text),
-                            formatting=format,
-                            hyperlink=hyperlink,
-                            content_layer=content_layer,
-                        )
         return
 
     def _rasterize_metafile(self, image_bytes: bytes) -> Optional[Image.Image]:
@@ -2765,21 +2822,9 @@ class MsPowerpointDocumentBackend(DeclarativeDocumentBackend, PaginatedDocumentB
             if slide.has_notes_slide:
                 notes_slide = slide.notes_slide
                 if notes_slide.notes_text_frame is not None:
-                    notes_text = _text_frame_text(notes_slide.notes_text_frame).strip()
-                    if notes_text:
-                        bbox = BoundingBox(l=0, t=0, r=0, b=0)
-                        prov = ProvenanceItem(
-                            page_no=slide_ind + 1,
-                            charspan=[0, len(notes_text)],
-                            bbox=bbox,
-                        )
-                        doc.add_text(
-                            label=DocItemLabel.TEXT,
-                            parent=parent_slide,
-                            text=notes_text,
-                            prov=prov,
-                            content_layer=ContentLayer.NOTES,
-                        )
+                    self._handle_notes(
+                        notes_slide.notes_text_frame, parent_slide, slide_ind, doc
+                    )
 
             # Extract comments for this slide
             self._extract_slide_comments(
